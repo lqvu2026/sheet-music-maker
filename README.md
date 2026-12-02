@@ -1,18 +1,30 @@
 # Sheet Music Maker
 
-Turns the vocal melody of an MP3 into a simple sheet-music PDF (single melody line, with a line under each staff for lyrics). Everything runs in the browser; no audio is uploaded.
+Turns an MP3 into a PDF of the **sung lead melody only** (one treble staff, no chords, no accompaniment). Runs entirely in the browser; nothing is uploaded.
 
-## Files
-- `index.html` – the whole app
-- `sheet-music-maker-icon.png` – 180x180 Home Screen icon (you make this one; the `apple-touch-icon` link is already in `index.html`)
+## Deploy (GitHub Pages)
+Upload these to the repository root, keeping the folders:
 
-## Use
-1. Choose one or more MP3s, pick the song.
-2. Pick who is singing (Auto works for most songs). Under More options you can set tempo, beats per measure, and start/end seconds to skip an intro.
-3. Tap **Create sheet music**, then **Save PDF** or **Share PDF**.
-4. Add lyrics later: paste them in the Lyrics box (one line per staff) and tap the button again. No re-analysis needed.
+```
+index.html
+lib/ort.wasm.min.js
+lib/ort-wasm-simd-threaded.mjs
+lib/ort-wasm-simd-threaded.wasm      (11 MB)
+models/vocal-unet-fp16.onnx          (20 MB)
+```
+Drag the whole `lib` and `models` folders into the GitHub upload page. Each file is under GitHub's 25 MB web-upload limit.
 
-If the notes look twice as fast or slow as the song, tap the 1/2x or 2x tempo button.
+## How it works
+1. Decode MP3 → 44.1 kHz stereo.
+2. A vocal-separation network (Spleeter 2-stem U-Net, MIT, converted to ONNX, runs in WebAssembly) isolates the voice.
+3. Singing = enough vocal-stem energy relative to the mix. Intros, interludes, outros and silence are skipped.
+4. Pitch is tracked on the voice only (Viterbi-smoothed, vibrato flattened, real pitch changes kept) and cut into notes.
+5. Tempo, time signature and key are shown only when reliably detected; otherwise they are omitted.
 
-## Publish (GitHub Pages)
-Commit `index.html` and the icon to the repo, wait 1-2 minutes, reload.
+First run downloads ~31 MB (cached afterwards).
+
+## Limitations
+- Needs a browser with WebAssembly SIMD (iOS/Safari 16.4+).
+- Backing vocals/harmonies, or a lead instrument the separator mistakes for voice, may add notes.
+- Tempo/meter are estimates; check them.
+- Not yet tested on iPhone Safari.
