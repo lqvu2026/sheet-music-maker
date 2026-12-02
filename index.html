@@ -865,7 +865,7 @@ async function modelBytes(onProgress){
   let cache=null;
   try{cache=await caches.open('sheet-music-voice-v1');const hit=await cache.match(url);if(hit)return new Uint8Array(await hit.arrayBuffer());}catch(e){cache=null;}
   const resp=await fetch(url);
-  if(!resp.ok)throw new Error('Could not download the voice detector (error '+resp.status+').');
+  if(!resp.ok)throw new Error('Could not download models/vocal-unet-fp16.onnx (error '+resp.status+'). The models folder may be missing from the website.');
   const total=+resp.headers.get('content-length')||0;
   const copy=cache?resp.clone():null;
   let bytes;
@@ -880,7 +880,7 @@ async function modelBytes(onProgress){
 async function loadModel(){
   if(st.sess)return st.sess;
   if(!window.ort){
-    await new Promise((res,rej)=>{const sc=document.createElement('script');sc.src='lib/ort.wasm.min.js';sc.onload=res;sc.onerror=()=>rej(new Error('Could not load the voice detector. Check your connection and try again.'));document.head.appendChild(sc);});
+    await new Promise((res,rej)=>{const sc=document.createElement('script');sc.src='lib/ort.wasm.min.js';sc.onload=res;sc.onerror=()=>rej(new Error('Could not load lib/ort.wasm.min.js. The lib folder may be missing from the website, or the connection failed.'));document.head.appendChild(sc);});
   }
   ort.env.wasm.numThreads=1;ort.env.wasm.proxy=false;ort.env.wasm.wasmPaths=new URL('lib/',location.href).href;
   const bytes=await modelBytes(p=>{setStatus('Downloading the voice detector\u2026 '+Math.round(p*100)+'%');setBar(0.02+p*0.08);});
