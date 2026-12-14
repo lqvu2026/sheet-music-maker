@@ -200,9 +200,11 @@ async function extractFeatures(L,R,n,runModel,progress){
       Ev[g]=Math.sqrt(ev);Em[g]=Math.sqrt(em);flux[g]=g?fl:0;
       const so=g*NB;
       for(let b=0;b<NB;b++){
-        let s=0;
-        for(let h=0;h<H;h++){const p=hpos[b*H+h];if(p<0)break;const i=p|0,fr=p-i;s+=A[i]*(1-fr)+A[i+1]*fr;}
-        sal[so+b]=s;
+        let s=0,so3=0,se3=0;
+        for(let h=0;h<H;h++){const p=hpos[b*H+h];if(p<0)break;const i=p|0,fr=p-i,v=A[i]*(1-fr)+A[i+1]*fr;s+=v;if(h<6){if(h&1)se3+=v;else so3+=v;}}
+        /* a candidate one octave too low has almost nothing at its odd harmonics: penalise it */
+        const r=so3/(se3+1e-9);
+        sal[so+b]=r>=0.6?s:s*(0.3+0.7*r/0.6);
       }
     }
     done=Math.min(nFrames,w0+T);
