@@ -360,10 +360,24 @@ function estimateTempo(F){
 
 /* Voice-only melody from the stored features (cheap: can be re-run without separating again). */
 function melodyFromFeatures(F,voice){
+  if(!voice||voice==='auto'){
+    const r=melodyFromFeatures(F,'wide');
+    if(r.notes.length&&r.medianMidi<=56)return melodyFromFeatures(F,'low');
+    return r;
+  }
   const sg=findSinging(F);
   if(!sg.runs.length)return{notes:[],singingSec:0,medianMidi:60,runs:[]};
   const midi=trackPitch(F,sg.runs,voice);
-  const notes=notesFromTrack(F,sg.runs,midi);
+  let notes=notesFromTrack(F,sg.runs,midi);
+  /* drop short stray notes (consonant/breath onsets) that jump far from the notes around them */
+  notes=notes.filter((q,i)=>{
+    if(q.end-q.start>0.35)return true;
+    const a=notes[i-1],b=notes[i+1];
+    const na=a&&q.start-a.end<0.4?a:null,nb=b&&b.start-q.end<0.4?b:null;
+    if(na&&nb)return !(Math.abs(q.midi-na.midi)>=7&&Math.abs(q.midi-nb.midi)>=7)||Math.abs(na.midi-nb.midi)>6;
+    const o=na||nb;
+    return !(o&&Math.abs(q.midi-o.midi)>=9);
+  });
   const ms=notes.map(q=>q.midi).sort((a,b)=>a-b);
   let frames=0;for(const [a,b] of sg.runs)frames+=b-a;
   return{notes,singingSec:frames*F.hopSec,medianMidi:ms.length?ms[ms.length>>1]:60,runs:sg.runs};
