@@ -221,15 +221,15 @@ function findSinging(F){
   const r=new Float32Array(nFrames);
   for(let i=0;i<nFrames;i++)r[i]=Ev[i]/(Em[i]+1e-6);
   const s=Array.from(Ev).sort((a,b)=>a-b),ref=s[Math.floor(s.length*0.95)]||0;
-  const floor=0.02*ref;
+  const floorIn=0.12*ref,floor=0.06*ref;
   const act=new Uint8Array(nFrames);
   let on=false;
   for(let i=0;i<nFrames;i++){
-    if(!on&&r[i]>=0.18&&Ev[i]>floor)on=true;
-    else if(on&&(r[i]<0.10||Ev[i]<floor))on=false;
+    if(!on&&r[i]>=0.45&&Ev[i]>floorIn)on=true;
+    else if(on&&(r[i]<0.30||Ev[i]<floor))on=false;
     act[i]=on?1:0;
   }
-  const gap=Math.round(0.2/hopSec),minRun=Math.round(0.25/hopSec);
+  const gap=Math.round(0.2/hopSec),minRun=Math.round(0.8/hopSec);
   // close short gaps (consonants, breaths) then drop very short bursts
   for(let i=0;i<nFrames;){
     if(act[i]){i++;continue;}
@@ -510,7 +510,7 @@ function buildScore(raw,o){
   }
   return{noteCount,measures,ts,fifths:sigF,showKey:sigF!==0,showTime:!!o.showTime,showTempo:!!o.showTempo,
     keyName:keyName(sigF,manualKey?false:det.minor),keyReliable:det.reliable,bpm,
-    clefShift:shift,playNotes:q.map(z=>({s:z.s,e:z.e,midi:z.midi})),s16,step};
+    clefShift:shift,playNotes:q.map(z=>({s:z.s,e:z.e,midi:z.midi})),s16,step,t0};
 }
 
 /* ---------- drawing ---------- */
@@ -620,6 +620,109 @@ function beamGroups(events,groupLen){
   flush();
   return groups;
 }
+
+
+/* ---------- repeated verses: find the same melody sung again later, write it once ---------- */
+function applyRepeats(notes){
+  const hop=0.1;
+  if(notes.length<20)return{notes,marks:[],removedSec:0};
+  const T=Math.ceil(notes[notes.length-1].end/hop)+2,f=new Int8Array(T).fill(-1);
+  for(const n of notes){const a=Math.floor(n.start/hop),b=Math.floor(n.end/hop);for(let k=a;k<=b&&k<T;k++)f[k]=((Math.round(n.midi)%12)+12)%12;}
+  const win=40,minLen=100,minLag=Math.round(8/hop),removed=new Uint8Array(T),protect=new Uint8Array(T);
+  const sel=[];
+  for(let round=0;round<3;round++){
+    let best=null;
+    for(let lag=minLag;lag<T-minLag;lag++){
+      const n=T-lag,pm=new Int32Array(n+1),pb=new Int32Array(n+1);
+      for(let i=0;i<n;i++){const x=f[i+lag],y=f[i],both=x>=0&&y>=0;let d=Math.abs(x-y);d=Math.min(d,12-d);
+        pm[i+1]=pm[i]+(both&&d<=1&&!removed[i+lag]&&!removed[i]?1:0);pb[i+1]=pb[i]+(both?1:0);}
+      const good=new Uint8Array(n);let cnt=0;
+      for(let i=0;i<n;i++){const a=Math.max(0,i-win/2),b=Math.min(n,i+win/2),m=pm[b]-pm[a],bb=pb[b]-pb[a];
+        if(bb>=0.5*win&&m>=0.65*bb&&!removed[i+lag]&&!protect[i+lag]){good[i]=1;cnt++;}}
+      if(cnt<minLen)continue;
+      // runs with gaps up to 3 s merged
+      const runs=[];let i=0;
+      while(i<n){if(!good[i]){i++;continue;}let j=i,last=i;while(j<n&&j-last<=30){if(good[j])last=j;j++;}runs.push([i,last+1]);i=last+1;}
+      const segs=runs.filter(r=>r[1]-r[0]>=minLen);
+      const tot=segs.reduce((a,r)=>a+r[1]-r[0],0);
+      if(tot>=minLen&&(!best||tot>best.tot))best={lag,segs,tot};
+    }
+    if(!best)break;
+    for(const [a,b] of best.segs){for(let k=a;k<b;k++){removed[k+best.lag]=1;protect[k]=1;}sel.push({lag:best.lag,a,b});}
+  }
+  if(!sel.length)return{notes,marks:[],removedSec:0};
+  // destination ranges in seconds, snapped to rests between phrases
+  const gaps=[];for(let i=1;i<notes.length;i++)if(notes[i].start-notes[i-1].end>=0.25)gaps.push((notes[i].start+notes[i-1].end)/2);
+  const snap=(t,r)=>{let b=t,d=r;for(const g of gaps){const x=Math.abs(g-t);if(x<d){d=x;b=g;}}return b;};
+  let ranges=sel.map(z=>({s:snap((z.a+z.lag)*hop,2.5),e:snap((z.b+z.lag)*hop,2.5),src:[snap(z.a*hop,2.5),snap(z.b*hop,2.5)]})).filter(r=>r.e-r.s>=6);
+  ranges.sort((a,b)=>a.s-b.s);
+  const merged=[];for(const r of ranges){const l=merged[merged.length-1];if(l&&r.s<=l.e+0.01){l.e=Math.max(l.e,r.e);}else merged.push(r);}
+  if(!merged.length)return{notes,marks:[],removedSec:0};
+  const shiftAt=t=>{let c=0;for(const r of merged){if(t>=r.e)c+=r.e-r.s;else if(t>r.s)c+=t-r.s;}return c;};
+  const out=[];
+  for(const n of notes){const mid=(n.start+n.end)/2;if(merged.some(r=>mid>=r.s&&mid<r.e))continue;const sh=shiftAt(n.start);out.push(Object.assign({},n,{start:n.start-sh,end:n.end-sh}));}
+  const marks=merged.map(r=>{
+    // the source of this range: the earlier passage it repeats
+    const z=sel.find(q=>Math.abs((q.a+q.lag)*hop-r.s)<3.2)||sel[0];
+    const sS=snap(z.a*hop,2.5),sE=snap(z.b*hop,2.5);
+    return{at:r.s-shiftAt(r.s),s:sS-shiftAt(sS),e:sE-shiftAt(sE),bars:0};
+  });
+  return{notes:out,marks,removedSec:merged.reduce((a,r)=>a+r.e-r.s,0)};
+}
+/* ---------- repeated sections: write a repeated verse only once ---------- */
+function condense(sc,marks){
+  const ms=sc.measures,n=ms.length,L=sc.ts.len;
+  const hasNote=m=>m.events.some(e=>e.kind==='note');
+  const feat=ms.map(m=>{
+    const pc=new Float32Array(12),g=new Float32Array(L).fill(-1);let tot=0;
+    for(const e of m.events){if(e.kind!=='note')continue;pc[((e.midi%12)+12)%12]+=e.dur;tot+=e.dur;for(let k=e.pos;k<Math.min(L,e.pos+e.dur);k++)g[k]=e.midi;}
+    return{pc,g,tot,nrm:Math.hypot(...pc)};
+  });
+  const sim=(i,j)=>{
+    const a=feat[i],b=feat[j];if(!a.tot||!b.tot)return 0;
+    let dot=0;for(let k=0;k<12;k++)dot+=a.pc[k]*b.pc[k];
+    const cs=dot/(a.nrm*b.nrm);let u=0,ok=0;
+    for(let k=0;k<L;k++){const x=a.g[k]>=0,y=b.g[k]>=0;if(x||y){u++;if(x&&y&&Math.abs(a.g[k]-b.g[k])<=1)ok++;}}
+    return 0.5*cs+0.5*(u?ok/u:0);
+  };
+  const MINRUN=6,W=4,TH=0.62;
+  const rep=new Int32Array(n).fill(-1),blocks=[];   // rep[i]=source bar index, or -1
+  let i=0;
+  while(false&&i<n){
+    let bestLen=0,bestLag=0;
+    for(let lag=MINRUN;lag<=i;lag++){
+      let len=0;const d=[];
+      while(i+len<n){d.push(sim(i+len,i+len-lag));const w=d.slice(-W);const mean=w.reduce((a,b)=>a+b,0)/w.length;
+        if(len>=W-1&&mean<TH)break;if(len<W-1&&d[len]<0.3)break;len++;}
+      // trim trailing weak bars
+      while(len>0&&d[len-1]<0.45)len--;
+      if(len>=MINRUN){let m=0;for(let k=0;k<len;k++)m+=d[k];m/=len;if(m>=0.7&&len>bestLen){bestLen=len;bestLag=lag;}}
+    }
+    if(bestLen){for(let k=0;k<bestLen;k++)rep[i+k]=i+k-bestLag;blocks.push([i,bestLen]);i+=bestLen;}else i++;
+  }
+  // keep bars: not repeats, not multi-bar rests, no leading/trailing empty bars
+  const keep=[];let first=-1,last=-1;
+  for(let k=0;k<n;k++)if(hasNote(ms[k])){if(first<0)first=k;last=k;}
+  if(first<0)return sc;
+  const shown=new Int32Array(n).fill(-1);
+  for(let k=first;k<=last;k++){
+    if(rep[k]>=0)continue;
+    if(!hasNote(ms[k])&&ms[k].events.some(e=>e.multi))continue;
+    shown[k]=keep.length;keep.push(ms[k]);
+  }
+  const src=k=>{let c=k,g=0;while(c>=0&&rep[c]>=0&&g++<50)c=rep[c];return c;};
+  const lines=[];let removed=0;
+  const barOf=t=>Math.floor((t-sc.t0)/(sc.s16*L)+1e-6);
+  const shownNo=idx=>{let r=0;for(let q=0;q<keep.length;q++){if(keep[q].barNo-1<=idx)r=q+1;else break;}return Math.max(1,r);};
+  for(const mk of (marks||[])){
+    const after=shownNo(barOf(mk.at)-1),a=shownNo(barOf(mk.s)),b2=shownNo(barOf(mk.e-0.05));
+    if(b2>=a)lines.push('After bar '+after+', play bars '+(a===b2?a:a+'\u2013'+b2)+' again.');
+    removed+=mk.bars||0;
+  }
+  keep.forEach((m,q)=>{m.barNo=q+1;});
+  sc.measures=keep;sc.form=lines;sc.removedBars=removed;
+  return sc;
+}
 function layoutAt(sc,o,k){
   const PW=612*k,PH=792*k,MX=50;
   const sp=7,ts=sc.ts;
@@ -645,11 +748,12 @@ function layoutAt(sc,o,k){
     i=j;
   }
   const lyr=o.lyricLines?24:0;
+  const fh=sc.form&&sc.form.length?13*(Math.min(sc.form.length,5)+1)+6:0;
   const pages=[];let page=null,y=0;
   const firstTop=MX+78;
   systems.forEach((s,si)=>{
     const h=s.extraAbove+8+4*sp+s.extraBelow+lyr+10;
-    if(!page||y+h>PH-MX+4){page={systems:[]};pages.push(page);y=pages.length===1?firstTop:MX+10;}
+    if(!page||y+h>PH-MX+4-fh){page={systems:[]};pages.push(page);y=pages.length===1?firstTop:MX+10;}
     s.staffTop=y+s.extraAbove+8;s.si=si;s.h=h;
     page.systems.push(s);y+=h;
   });
@@ -811,6 +915,11 @@ function renderPage(sc,o,L,pageIdx,makeCanvas,S){
   });
   ctx.fillStyle='#999';ctx.font='9px '+SANS;ctx.textAlign='center';
   ctx.fillText((pageIdx+1)+' / '+L.pages.length,PW/2,PH-MX/2+4);
+  if(pageIdx===L.pages.length-1&&sc.form&&sc.form.length){
+    ctx.textAlign='left';ctx.fillStyle='#333';ctx.font='italic 11px '+SERIF;
+    const ls=['Repeats (written once above):'].concat(sc.form.slice(0,5));if(sc.form.length>5)ls.push('\u2026');
+    ls.forEach((t,q)=>ctx.fillText(t,MX,PH-MX/2-12-(ls.length-1-q)*13));
+  }
   return cv;
 }
 
@@ -841,7 +950,7 @@ function buildPDF(jpegs,pxWs,pxHs){
   return out;
 }
 
-return{layoutAt,SPL,extractFeatures,melodyFromFeatures,estimateTempo,buildScore,layout,renderPage,buildPDF,b64ToBytes,PW,PH,keyName,MAJOR_NAMES,TS};
+return{applyRepeats,condense,layoutAt,SPL,extractFeatures,melodyFromFeatures,estimateTempo,buildScore,layout,renderPage,buildPDF,b64ToBytes,PW,PH,keyName,MAJOR_NAMES,TS};
 })();
 /* CORE-END */
 
@@ -954,15 +1063,17 @@ async function makeSheet(){
   const voice=$('voice').value;
   const clefShift=voice==='low'?12:(voice==='high'?0:(st.medianMidi<57?12:0));
   const manualBpm=!!parseFloat($('bpm').value),tsSel=$('timesig').value,auto=tsSel==='auto';
-  const sc=CORE.buildScore(st.raw,{bpm,timesig:auto?st.tempo.meter.ts:tsSel,fifths:'auto',clefShift,
+  const rp=CORE.applyRepeats(st.raw);
+  const sc=CORE.buildScore(rp.notes,{bpm,timesig:auto?st.tempo.meter.ts:tsSel,fifths:'auto',clefShift,
     showTime:auto?st.tempo.meter.reliable:true,showTempo:manualBpm||st.tempo.reliable});
   if(!sc)throw new Error('No notes to write.');
+  sc.removedBars=0;CORE.condense(sc,rp.marks);sc.removedSec=rp.removedSec;
   st.score=sc;
   const lines=$('lyrics').value.split(/\r?\n/).map(s=>s.trim());
   const opt={title:$('title').value.trim()||'Untitled',lyricLines:true,lyricsArr:lines.some(Boolean)?lines:null};
   if(opt.lyricsArr){while(opt.lyricsArr.length&&!opt.lyricsArr[opt.lyricsArr.length-1])opt.lyricsArr.pop();}
   const L=CORE.layout(sc,opt);
-  const S=Math.min(4,2*L.k),jpegs=[];
+  const q4=v=>Math.max(0.5,Math.floor(v*4)/4),S=q4(Math.min(4,2*L.k)),jpegs=[];
   st.urls.forEach(u=>URL.revokeObjectURL(u));st.urls=[];
   $('pages').innerHTML='';
   const hasInk=cv=>{
@@ -973,7 +1084,7 @@ async function makeSheet(){
   };
   for(let p=0;p<L.pages.length;p++){
     let bytes=null;
-    for(const sc2 of [S,S*0.75,S*0.5]){
+    for(const sc2 of [S,q4(S*0.75),q4(S*0.5)]){
       const cv=CORE.renderPage(sc,opt,L,p,(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;},sc2);
       let ok=false,url='';
       try{url=cv.toDataURL('image/jpeg',0.92);ok=url.length>4000&&hasInk(cv);}catch(e){ok=false;}
@@ -990,7 +1101,7 @@ async function makeSheet(){
   st.pdf=new Blob([pdf],{type:'application/pdf'});
   st.pdfName=(opt.title.replace(/[\\/:*?"<>|]+/g,'').trim()||'Sheet music')+'.pdf';
   const mm=Math.floor(st.singingSec/60),ss=Math.round(st.singingSec%60);
-  const bits=['Found '+sc.noteCount+' notes in '+Math.round(st.singingSec)+' seconds of singing ('+mm+':'+String(ss).padStart(2,'0')+'). Instrumental parts were left out.'];
+  const bits=['Found '+sc.noteCount+' notes in '+Math.round(st.singingSec)+' seconds of singing ('+mm+':'+String(ss).padStart(2,'0')+'). Instrumental parts were left out.'+(sc.removedSec>0?' A repeated part ('+Math.round(sc.removedSec)+' seconds) is written only once; see the note at the bottom.':'')];
   bits.push(sc.showTempo?'Tempo about '+bpm+' BPM.':'The tempo could not be measured reliably, so no tempo is printed.');
   if(!sc.showTime&&auto)bits.push('The time signature could not be measured reliably, so none is printed (bars have 4 beats).');
   if(!sc.showKey)bits.push('No key signature is printed because the key was not clear.');
